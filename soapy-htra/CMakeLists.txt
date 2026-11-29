@@ -33,6 +33,10 @@ target_link_libraries(HarogicSupport PRIVATE
     ${LibHTRA_LIBRARIES}
 )
 
+if(WIN32)
+    target_link_libraries(HarogicSupport PRIVATE ws2_32)
+endif()
+
 message(STATUS "Configuration successful! Target 'HarogicSupport' will be built.")
 message(STATUS "Final install path will be: ${SoapySDR_MODULE_INSTALL_DIR}")
 message(STATUS "GNU Radio usage: Core -> Soapy -> Source -> Soapy Custom Source")

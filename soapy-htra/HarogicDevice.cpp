@@ -18,9 +18,17 @@
  * Or see <https://www.gnu.org/licenses/>.
  */
 
-#include "HarogicDevice.hpp"
-
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#endif
+
+#include "HarogicDevice.hpp"
 #include <cctype>
 #include <cstdio>
 #include <initializer_list>
@@ -313,27 +321,17 @@ SoapySDR::Kwargs SoapyHarogic::getHardwareInfo() const {
 }
 size_t SoapyHarogic::getNumChannels(const int dir) const { return (dir == SOAPY_SDR_RX) ? 1 : 0; }
 
-std::vector<std::string> SoapyHarogic::getStreamFormats(const int, const size_t) const {
-    // Add CS32 to the list of supported formats
-    return {SOAPY_SDR_CF32, SOAPY_SDR_CS32, SOAPY_SDR_CS16, SOAPY_SDR_CS8};
+std::vector<std::string> SoapyHarogic::getStreamFormats(
+    const int, const size_t) const
+{
+    return {SOAPY_SDR_CF32};
 }
 
-std::string SoapyHarogic::getNativeStreamFormat(const int, const size_t, double &fullScale) const {
-    if (_native_format_selection == "CS32") {
-        fullScale = 2147483648.0; // 2^31
-        return SOAPY_SDR_CS32;
-    }
-    if (_native_format_selection == "CF32") {
-        fullScale = 1.0; // Native floats are already normalized
-        return SOAPY_SDR_CF32;
-    }
-    if (_native_format_selection == "CS8" || (_native_format_selection == "AUTO" && _sample_rate > RESOLTRIG)) {
-        fullScale = 128.0; // 2^7
-        return SOAPY_SDR_CS8;
-    }
-    // Default to CS16
-    fullScale = 32768.0; // 2^15
-    return SOAPY_SDR_CS16;
+std::string SoapyHarogic::getNativeStreamFormat(
+    const int, const size_t, double &fullScale) const
+{
+    fullScale = 1.0;
+    return SOAPY_SDR_CF32;
 }
 
 SoapySDR::ArgInfoList SoapyHarogic::getStreamArgsInfo(const int, const size_t) const {
@@ -350,10 +348,30 @@ SoapySDR::ArgInfoList SoapyHarogic::getStreamArgsInfo(const int, const size_t) c
     return infos;
 }
 
-SoapySDR::Stream *SoapyHarogic::setupStream(const int direction, const std::string &, const std::vector<size_t> &, const SoapySDR::Kwargs &args) {
-    if (direction != SOAPY_SDR_RX) throw std::runtime_error("Harogic driver only supports RX");
-    _native_format_selection = args.count("native_format") ? args.at("native_format") : "AUTO";
-    SoapySDR_logf(SOAPY_SDR_INFO, "Native format selection: %s", _native_format_selection.c_str());
+SoapySDR::Stream *SoapyHarogic::setupStream(
+    const int direction,
+    const std::string &format,
+    const std::vector<size_t> &,
+    const SoapySDR::Kwargs &args)
+{
+    if (direction != SOAPY_SDR_RX)
+        throw std::runtime_error(
+            "Harogic driver only supports RX");
+
+    if (format != SOAPY_SDR_CF32)
+        throw std::runtime_error(
+            "Harogic driver only supports CF32 output");
+
+    _native_format_selection =
+        args.count("native_format")
+        ? args.at("native_format")
+        : "AUTO";
+
+    SoapySDR_logf(
+        SOAPY_SDR_INFO,
+        "Native format selection: %s",
+        _native_format_selection.c_str());
+
     return (SoapySDR::Stream *)this;
 }
 
@@ -363,7 +381,18 @@ void SoapyHarogic::closeStream(SoapySDR::Stream *stream) {
     _native_format_selection = "AUTO";
 }
 
-size_t SoapyHarogic::getStreamMTU(SoapySDR::Stream *) const { return _mtu; }
+//size_t SoapyHarogic::getStreamMTU(SoapySDR::Stream *) const { return _mtu; }
+size_t SoapyHarogic::getStreamMTU(SoapySDR::Stream *) const {
+    size_t mtu = (_mtu > 0) ? _mtu : 16240;
+
+    SoapySDR_logf(
+        SOAPY_SDR_INFO,
+        "getStreamMTU: internal=%zu, returned=%zu",
+        _mtu, mtu);
+
+    return mtu;
+}
+
 
 int SoapyHarogic::activateStream(SoapySDR::Stream *, const int, const long long, const size_t) {
     std::lock_guard<std::mutex> lock(_device_mutex);
@@ -476,6 +505,8 @@ int SoapyHarogic::deactivateStream(SoapySDR::Stream *, const int, const long lon
 
 int SoapyHarogic::readStream(SoapySDR::Stream *, void *const *buffs, const size_t numElems, int &flags, long long &, const long timeoutUs) {
     std::unique_lock<std::mutex> lock(_buffer_mutex);
+
+
     if (!_buffer_cv.wait_for(lock, std::chrono::microseconds(timeoutUs), [&]{ return _ring_buffer.size() >= numElems || !_rx_thread_running; })) {
         return SOAPY_SDR_TIMEOUT;
     }
@@ -488,6 +519,7 @@ int SoapyHarogic::readStream(SoapySDR::Stream *, void *const *buffs, const size_
         SoapySDR_log(SOAPY_SDR_SSI, "D");
     }
     return _ring_buffer.read((std::complex<float>*)buffs[0], numElems);
+
 }
 
 void SoapyHarogic::_rx_thread() {
@@ -495,6 +527,9 @@ void SoapyHarogic::_rx_thread() {
     std::vector<std::complex<float>> temp_buf;
     if (_mtu > 0) temp_buf.resize(_mtu);
     IQStream_TypeDef iqs;
+
+    uint64_t rateSamples = 0;
+auto rateStart = std::chrono::steady_clock::now();
 
     while (_rx_thread_running) {
         int ret;
@@ -514,6 +549,7 @@ void SoapyHarogic::_rx_thread() {
         }
 
         uint32_t packetSamples = iqs.IQS_StreamInfo.PacketSamples;
+
         if (packetSamples == 0 || iqs.AlternIQStream == nullptr) continue;
         if (temp_buf.size() != packetSamples) temp_buf.resize(packetSamples);
 
@@ -548,6 +584,31 @@ void SoapyHarogic::_rx_thread() {
         if (!_ring_buffer.write(temp_buf.data(), packetSamples)) SoapySDR_log(SOAPY_SDR_SSI, "O");
         lock.unlock();
         _buffer_cv.notify_one();
+
+
+
+//DEBUG
+        // Measure actual incoming sample rate
+rateSamples += packetSamples;
+
+auto now = std::chrono::steady_clock::now();
+
+double elapsed =
+    std::chrono::duration<double>(now - rateStart).count();
+
+if (elapsed >= 1.0) {
+    SoapySDR_logf(
+        SOAPY_SDR_INFO,
+        "Actual RX rate: %.6f MS/s",
+        rateSamples / elapsed / 1e6);
+
+    rateSamples = 0;
+    rateStart = now;
+}
+
+
+
+        
     }
 
     _buffer_cv.notify_all();
