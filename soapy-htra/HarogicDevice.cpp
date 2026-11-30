@@ -18,19 +18,28 @@
  * Or see <https://www.gnu.org/licenses/>.
  */
 
-#include "HarogicDevice.hpp"
-
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
+#endif
+
+#include "HarogicDevice.hpp"
 #include <cctype>
 #include <cstdio>
 #include <initializer_list>
-
-// Define constants for clarity
-#define RESOLTRIG 60e6  // Sample rate threshold for auto-selecting CS8
-#define MIN_FREQ 9e3
-#define MAX_FREQ 40e9
+#include <cmath>
 
 namespace {
+
+constexpr uint64_t HTRA_TIMER_FREQUENCY_HZ = 125000000ULL;
+
+constexpr uint64_t HTRA_TIMER_TICK_NS =
+    1000000000ULL / HTRA_TIMER_FREQUENCY_HZ;
 
 constexpr uint16_t HTRA_ETH_REMOTE_PORT = 5000;
 constexpr int32_t HTRA_ETH_READ_TIMEOUT_MS = 5000;
@@ -152,6 +161,32 @@ SoapyHarogic::SoapyHarogic(const SoapySDR::Kwargs &args) :
     _lo_mode(LOOpt_Auto),
     _native_format_selection("AUTO")
 {
+    // Compare compile-time SDK and runtime API versions.
+    const unsigned int sdkVersion = (API_Version);
+    const unsigned int runtimeVersion = Get_APIVersion();
+
+    const auto versionString = [](unsigned int version) {
+        return std::to_string((version >> 16) & 0xFF) + "." +
+               std::to_string((version >> 8) & 0xFF) + "." +
+               std::to_string(version & 0xFF);
+    };
+
+    SoapySDR_logf(
+        SOAPY_SDR_INFO,
+        "Harogic SDK header version: %s",
+        versionString(sdkVersion).c_str());
+
+    SoapySDR_logf(
+        SOAPY_SDR_INFO,
+        "Harogic runtime API version: %s",
+        versionString(runtimeVersion).c_str());
+
+    if (sdkVersion != runtimeVersion) {
+        SoapySDR_log(
+            SOAPY_SDR_WARNING,
+            "Harogic SDK and runtime API versions differ. "
+            "Binary compatibility is not guaranteed.");
+    }
     if (args.count("serial")) _serial = args.at("serial");
 
     const std::string interfaceArg = getFirstArg(args, {"interface", "physical_interface"});
@@ -294,6 +329,27 @@ SoapyHarogic::SoapyHarogic(const SoapySDR::Kwargs &args) :
     Device_Close(&dev_tmp);
 }
 
+DataFormat_TypeDef SoapyHarogic::_select_hardware_format() const
+{
+    if (_native_format_selection == "CS8")
+        return Complex8bit;
+
+    if (_native_format_selection == "CS16")
+        return Complex16bit;
+
+    if (_native_format_selection == "CS32")
+        return Complex32bit;
+
+    if (_native_format_selection == "AUTO")
+        return (_sample_rate > RESOLTRIG)
+            ? Complex8bit
+            : Complex16bit;
+
+    throw std::runtime_error(
+        "Unsupported hardware IQ format: " +
+        _native_format_selection);
+}
+
 SoapyHarogic::~SoapyHarogic() {
     deactivateStream(nullptr, 0, 0);
 }
@@ -313,61 +369,117 @@ SoapySDR::Kwargs SoapyHarogic::getHardwareInfo() const {
 }
 size_t SoapyHarogic::getNumChannels(const int dir) const { return (dir == SOAPY_SDR_RX) ? 1 : 0; }
 
-std::vector<std::string> SoapyHarogic::getStreamFormats(const int, const size_t) const {
-    // Add CS32 to the list of supported formats
-    return {SOAPY_SDR_CF32, SOAPY_SDR_CS32, SOAPY_SDR_CS16, SOAPY_SDR_CS8};
+std::vector<std::string> SoapyHarogic::getStreamFormats(
+    const int, const size_t) const
+{
+    return {SOAPY_SDR_CF32};
 }
 
-std::string SoapyHarogic::getNativeStreamFormat(const int, const size_t, double &fullScale) const {
-    if (_native_format_selection == "CS32") {
-        fullScale = 2147483648.0; // 2^31
-        return SOAPY_SDR_CS32;
-    }
-    if (_native_format_selection == "CF32") {
-        fullScale = 1.0; // Native floats are already normalized
-        return SOAPY_SDR_CF32;
-    }
-    if (_native_format_selection == "CS8" || (_native_format_selection == "AUTO" && _sample_rate > RESOLTRIG)) {
-        fullScale = 128.0; // 2^7
-        return SOAPY_SDR_CS8;
-    }
-    // Default to CS16
-    fullScale = 32768.0; // 2^15
-    return SOAPY_SDR_CS16;
+std::string SoapyHarogic::getNativeStreamFormat(
+    const int, const size_t, double &fullScale) const
+{
+    fullScale = 1.0;
+    return SOAPY_SDR_CF32;
 }
 
 SoapySDR::ArgInfoList SoapyHarogic::getStreamArgsInfo(const int, const size_t) const {
     SoapySDR::ArgInfoList infos;
     SoapySDR::ArgInfo format_arg;
     format_arg.key = "native_format";
-    format_arg.name = "Native Format";
-    format_arg.description = "Request a specific native format. AUTO selects based on sample rate.";
+    format_arg.name = "Hardware IQ Format";
+    format_arg.description =
+        "Select the hardware IQ format. "
+        "AUTO selects based on sample rate. "
+        "SoapySDR output is always CF32.";
     format_arg.type = SoapySDR::ArgInfo::STRING;
     // Add CS32 to the dropdown options
-    format_arg.options = {"AUTO", "CF32", "CS32", "CS16", "CS8"};
+    format_arg.options = {"AUTO", "CS32", "CS16", "CS8"};
     format_arg.value = "AUTO";
     infos.push_back(format_arg);
     return infos;
 }
 
-SoapySDR::Stream *SoapyHarogic::setupStream(const int direction, const std::string &, const std::vector<size_t> &, const SoapySDR::Kwargs &args) {
-    if (direction != SOAPY_SDR_RX) throw std::runtime_error("Harogic driver only supports RX");
-    _native_format_selection = args.count("native_format") ? args.at("native_format") : "AUTO";
-    SoapySDR_logf(SOAPY_SDR_INFO, "Native format selection: %s", _native_format_selection.c_str());
+SoapySDR::Stream *SoapyHarogic::setupStream(
+    const int direction,
+    const std::string &format,
+    const std::vector<size_t> &,
+    const SoapySDR::Kwargs &args)
+{
+    std::lock_guard<std::mutex> lifecycleLock(_lifecycle_mutex);
+    std::lock_guard<std::mutex> lock(_device_mutex);
+
+if (_rx_thread_running)
+    throw std::runtime_error(
+        "Cannot set up stream while streaming");
+
+    if (direction != SOAPY_SDR_RX)
+        throw std::runtime_error(
+            "Harogic driver only supports RX");
+
+    if (format != SOAPY_SDR_CF32)
+        throw std::runtime_error(
+            "Harogic driver only supports CF32 output");
+
+    _native_format_selection =
+        args.count("native_format")
+        ? args.at("native_format")
+        : "AUTO";
+
+    if (_native_format_selection != "AUTO" &&
+        _native_format_selection != "CS8" &&
+        _native_format_selection != "CS16" &&
+        _native_format_selection != "CS32") {
+        throw std::runtime_error(
+            "Unsupported hardware IQ format: " +
+            _native_format_selection);
+    }
+
+    SoapySDR_logf(
+        SOAPY_SDR_INFO,
+        "Native format selection: %s",
+        _native_format_selection.c_str());
+
     return (SoapySDR::Stream *)this;
 }
 
-void SoapyHarogic::closeStream(SoapySDR::Stream *stream) {
-    this->deactivateStream(stream, 0, 0);
+void SoapyHarogic::closeStream(SoapySDR::Stream *stream)
+{
+    std::lock_guard<std::mutex> lifecycleLock(_lifecycle_mutex);
+
+    _deactivate_stream();
+
+    std::lock_guard<std::mutex> deviceLock(_device_mutex);
+    std::lock_guard<std::mutex> bufferLock(_buffer_mutex);
+
+    _discardedSamples += _ring_buffer.size();
     _ring_buffer.clear();
+
+    _bufferTimestamp = 0;
+    _bufferTicksPerSample = 0;
+    _bufferTimestampValid = false;
+
+    _overflow_flag = false;
+
     _native_format_selection = "AUTO";
 }
 
-size_t SoapyHarogic::getStreamMTU(SoapySDR::Stream *) const { return _mtu; }
+size_t SoapyHarogic::getStreamMTU(SoapySDR::Stream *) const
+{
+    // Software MTU independent of hardware packet size.
+    return 8192;
+}
+
 
 int SoapyHarogic::activateStream(SoapySDR::Stream *, const int, const long long, const size_t) {
+    std::lock_guard<std::mutex> lifecycleLock(_lifecycle_mutex);
+
+    if (_rx_thread_running)
+        return 0;
+
+    // Clean up any previous worker and device handle.
+    _deactivate_stream();
+
     std::lock_guard<std::mutex> lock(_device_mutex);
-    if (_rx_thread_running) return 0;
 
     try {
         BootProfile_TypeDef bprofile = makeBootProfile(_physical_interface, _ip_address, true);
@@ -391,18 +503,7 @@ int SoapyHarogic::activateStream(SoapySDR::Stream *, const int, const long long,
         _profile.TriggerMode = Adaptive;
 
         // Handle format selection, including the unsupported CF32 case
-        if (_native_format_selection == "CF32") {
-            SoapySDR_log(SOAPY_SDR_WARNING, "CF32 (Complexfloat) is not supported in IQS mode. Falling back to CS16.");
-            _profile.DataFormat = Complex16bit;
-        } else if (_native_format_selection == "CS32") {
-            _profile.DataFormat = Complex32bit;
-        } else if (_native_format_selection == "CS16") {
-            _profile.DataFormat = Complex16bit;
-        } else if (_native_format_selection == "CS8") {
-            _profile.DataFormat = Complex8bit;
-        } else { // AUTO mode
-            _profile.DataFormat = (_sample_rate > RESOLTRIG) ? Complex8bit : Complex16bit;
-        }
+        _profile.DataFormat = _select_hardware_format();
 
         _profile.CenterFreq_Hz = _center_freq;
         _profile.RefLevel_dBm = _ref_level;
@@ -414,12 +515,22 @@ int SoapyHarogic::activateStream(SoapySDR::Stream *, const int, const long long,
         _profile.LOOptimization = _lo_mode;
 
         std::string formatStr;
+
         switch (_profile.DataFormat) {
-            case Complex32bit: formatStr = "CS32 (Native)"; break;
-            case Complex16bit: formatStr = "CS16 (Native)"; break;
-            case Complex8bit:  formatStr = "CS8 (Native)"; break;
-            default: formatStr = "Unknown"; break;
+            case Complex32bit:
+                formatStr = "CS32 (Native)";
+                break;
+            case Complex16bit:
+                formatStr = "CS16 (Native)";
+                break;
+            case Complex8bit:
+                formatStr = "CS8 (Native)";
+                break;
+            default:
+                formatStr = "Unknown";
+                break;
         }
+
 
         SoapySDR_log(SOAPY_SDR_INFO, "[ SoapyHarogic by FlUxIuS @ Penthertz.com ]");
         SoapySDR_log(SOAPY_SDR_INFO, "--- Harogic Activating Stream with Settings ---");
@@ -436,125 +547,502 @@ int SoapyHarogic::activateStream(SoapySDR::Stream *, const int, const long long,
         SoapySDR_logf(SOAPY_SDR_INFO, "  - Gain Strategy:    %s", gainStratStr.c_str());
         SoapySDR_log(SOAPY_SDR_INFO, "---------------------------------------------");
 
-        IQS_StreamInfo_TypeDef info;
-        ret = IQS_Configuration(&_dev_handle, &_profile, &_profile, &info);
-        if (ret < 0) throw std::runtime_error("IQS_Configuration failed with code " + std::to_string(ret));
+        IQS_Profile_TypeDef actualProfile{};
+        IQS_StreamInfo_TypeDef info{};
+
+        ret = IQS_Configuration(
+            &_dev_handle,
+            &_profile,
+            &actualProfile,
+            &info);
+
+        if (ret != 0)
+            throw std::runtime_error(
+                "IQS_Configuration failed with code " +
+                std::to_string(ret));
+
+        _profile = actualProfile;
         
         _mtu = info.PacketSamples;
         if (_mtu == 0) throw std::runtime_error("Device returned an MTU of 0 samples.");
         
         ret = IQS_BusTriggerStart(&_dev_handle);
-        if (ret < 0) throw std::runtime_error("IQS_BusTriggerStart failed with code " + std::to_string(ret));
+        if (ret != 0) throw std::runtime_error("IQS_BusTriggerStart failed with code " + std::to_string(ret));
         
-        _rx_thread_running = true;
-        _rx_worker_thread = std::thread(&SoapyHarogic::_rx_thread, this);
-        SoapySDR_logf(SOAPY_SDR_INFO, "Stream activated with MTU %zu", _mtu);
+        {
+            std::lock_guard<std::mutex> lock(_buffer_mutex);
+
+            _ring_buffer.clear();
+
+            _rxSamples = 0;
+            _bufferedSamples = 0;
+            _deliveredSamples = 0;
+            _droppedSamples = 0;
+            _discardedSamples = 0;
+            _overflowEvents = 0;
+            _overflow_flag = false;
+            _bufferTimestamp = 0;
+            _bufferTicksPerSample = 0;
+            _bufferTimestampValid = false;
+        }
+
+        SoapySDR_logf(
+            SOAPY_SDR_INFO,
+            "Starting RX worker with MTU %zu", _mtu);
+
+        {
+            std::lock_guard<std::mutex> bufferLock(_buffer_mutex);
+            _rx_thread_running = true;
+        }
+
+        _rx_worker_thread = std::thread(
+            &SoapyHarogic::_rx_thread, this);
 
     } catch (const std::exception &e) {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "activateStream caught exception: %s", e.what());
-        if (_dev_handle) { Device_Close(&_dev_handle); _dev_handle = nullptr; }
+
+        {
+            std::lock_guard<std::mutex> bufferLock(_buffer_mutex);
+            _rx_thread_running = false;
+        }
+
+        _buffer_cv.notify_all();
+
+        SoapySDR_logf(
+            SOAPY_SDR_ERROR,
+            "activateStream caught exception: %s",
+            e.what());
+
+        if (_dev_handle) {
+            IQS_BusTriggerStop(&_dev_handle);
+            Device_Close(&_dev_handle);
+            _dev_handle = nullptr;
+        }
+
+        _mtu = 0;
+
         return SOAPY_SDR_STREAM_ERROR;
     }
     return 0;
 }
 
-int SoapyHarogic::deactivateStream(SoapySDR::Stream *, const int, const long long) {
-    if (!_rx_thread_running && !_rx_worker_thread.joinable()) return 0;
-    _rx_thread_running = false;
-    _buffer_cv.notify_one();
-    if (_rx_worker_thread.joinable()) _rx_worker_thread.join();
-    
+int SoapyHarogic::deactivateStream(
+    SoapySDR::Stream *, const int, const long long)
+{
+    std::lock_guard<std::mutex> lifecycleLock(_lifecycle_mutex);
+
+    return _deactivate_stream();
+}
+
+    // Caller must hold _lifecycle_mutex.
+int SoapyHarogic::_deactivate_stream()
+{
+    {
+        std::lock_guard<std::mutex> bufferLock(_buffer_mutex);
+        _rx_thread_running = false;
+    }
+
+    _buffer_cv.notify_all();
+
+    const bool hadWorker = _rx_worker_thread.joinable();
+
+    if (hadWorker)
+        _rx_worker_thread.join();
+
     std::lock_guard<std::mutex> lock(_device_mutex);
+
+    if (!hadWorker && !_dev_handle)
+        return 0;
+
     if (_dev_handle) {
         IQS_BusTriggerStop(&_dev_handle);
         Device_Close(&_dev_handle);
         _dev_handle = nullptr;
     }
+    {
+        std::lock_guard<std::mutex> lock(_buffer_mutex);
+
+        SoapySDR_log(SOAPY_SDR_INFO,
+            "--- RX Stream Statistics ---");
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Received samples:  %" PRIu64, _rxSamples);
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Buffered samples:  %" PRIu64, _bufferedSamples);
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Delivered samples: %" PRIu64, _deliveredSamples);
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Dropped samples:   %" PRIu64, _droppedSamples);
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Discarded samples: %" PRIu64, _discardedSamples);
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Overflow events:   %" PRIu64, _overflowEvents);
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "Remaining samples: %zu", _ring_buffer.size());
+
+        SoapySDR_log(SOAPY_SDR_INFO,
+            "----------------------------");
+    }
     SoapySDR_log(SOAPY_SDR_INFO, "Stream deactivated");
     return 0;
 }
 
-int SoapyHarogic::readStream(SoapySDR::Stream *, void *const *buffs, const size_t numElems, int &flags, long long &, const long timeoutUs) {
+int SoapyHarogic::readStream(
+    SoapySDR::Stream *,
+    void *const *buffs,
+    const size_t numElems,
+    int &flags,
+    long long &timeNs,
+    const long timeoutUs)
+{
     std::unique_lock<std::mutex> lock(_buffer_mutex);
-    if (!_buffer_cv.wait_for(lock, std::chrono::microseconds(timeoutUs), [&]{ return _ring_buffer.size() >= numElems || !_rx_thread_running; })) {
+
+    flags = 0;
+
+    if (!_buffer_cv.wait_for(
+            lock,
+            std::chrono::microseconds(timeoutUs),
+            [&] {
+                return _overflow_flag.load() ||
+                       _ring_buffer.size() >= numElems ||
+                       !_rx_thread_running;
+            })) {
+
         return SOAPY_SDR_TIMEOUT;
     }
-    if (!_rx_thread_running && _ring_buffer.size() < numElems) {
+
+    if (_overflow_flag.exchange(false)) {
+
+        _discardedSamples += _ring_buffer.size();
+
+        _ring_buffer.clear();
+
+        _bufferTimestamp = 0;
+        _bufferTicksPerSample = 0;
+        _bufferTimestampValid = false;
+
+        ++_overflowEvents;
+
+        return SOAPY_SDR_OVERFLOW;
+    }
+
+    if (!_rx_thread_running &&
+        _ring_buffer.size() < numElems) {
+
         return SOAPY_SDR_STREAM_ERROR;
     }
-    flags = 0;
-    if (_overflow_flag.exchange(false)) {
-        flags |= SOAPY_SDR_END_BURST;
-        SoapySDR_log(SOAPY_SDR_SSI, "D");
+
+    const size_t samplesRead =
+        _ring_buffer.read(
+            static_cast<std::complex<float>*>(buffs[0]),
+            numElems);
+
+    _deliveredSamples += samplesRead;
+
+    if (samplesRead > 0 && _bufferTimestampValid) {
+
+        timeNs = static_cast<long long>(
+            _bufferTimestamp * HTRA_TIMER_TICK_NS);
+
+        flags |= SOAPY_SDR_HAS_TIME;
+
+        _bufferTimestamp +=
+            static_cast<uint64_t>(samplesRead)
+            * _bufferTicksPerSample;
     }
-    return _ring_buffer.read((std::complex<float>*)buffs[0], numElems);
+
+    if (_ring_buffer.size() == 0) {
+        _bufferTimestampValid = false;
+    }
+
+    return static_cast<int>(samplesRead);
 }
 
 void SoapyHarogic::_rx_thread() {
     SoapySDR_log(SOAPY_SDR_INFO, "RX worker thread started.");
     std::vector<std::complex<float>> temp_buf;
-    if (_mtu > 0) temp_buf.resize(_mtu);
-    IQStream_TypeDef iqs;
+    IQStream_TypeDef iqs{};
 
-    while (_rx_thread_running) {
-        int ret;
-        {
-            std::lock_guard<std::mutex> lock(_device_mutex);
-            if (!_dev_handle) break;
-            ret = IQS_GetIQStream_PM1(&_dev_handle, &iqs);
-        }
 
-        if (!_rx_thread_running) break;
-        if (ret < 0) {
-            if (ret == APIRETVAL_WARNING_BusTimeOut) { SoapySDR_log(SOAPY_SDR_SSI, "T"); continue; }
-            if (ret == APIRETVAL_WARNING_IFOverflow) { _overflow_flag = true; continue; }
-            SoapySDR_logf(SOAPY_SDR_ERROR, "Fatal streaming error: %d. Worker thread stopping.", ret);
-            _rx_thread_running = false;
-            break;
-        }
+    uint64_t timestampChecks = 0;
+    uint64_t timestampErrors = 0;
+    uint64_t missingSamples = 0;
+    uint64_t timestampAnomalies = 0;
 
-        uint32_t packetSamples = iqs.IQS_StreamInfo.PacketSamples;
-        if (packetSamples == 0 || iqs.AlternIQStream == nullptr) continue;
-        if (temp_buf.size() != packetSamples) temp_buf.resize(packetSamples);
+    uint64_t previousTimestamp = 0;
+    uint64_t timestampDelta = 0;
+    uint32_t previousPacketSamples = 0;
+    bool timestampValid = false;
+    uint64_t previousConfigurationGeneration = 0;
 
-        switch (_profile.DataFormat) {
-            case Complex8bit: {
-                int8_t* in = (int8_t*)iqs.AlternIQStream;
-                for(size_t i = 0; i < packetSamples; ++i) temp_buf[i] = std::complex<float>(in[2*i] / 127.0f, in[2*i+1] / 127.0f);
+    uint64_t rateSamples = 0;
+    auto rateStart = std::chrono::steady_clock::now();
+
+    try {
+        while (_rx_thread_running) {
+
+            std::unique_lock<std::mutex> deviceLock(_device_mutex);
+
+            if (!_rx_thread_running || !_dev_handle)
                 break;
+
+            if (previousConfigurationGeneration !=
+                _configurationGeneration) {
+
+                previousConfigurationGeneration =
+                    _configurationGeneration;
+
+                timestampValid = false;
+                previousTimestamp = 0;
+                previousPacketSamples = 0;
+
+                rateSamples = 0;
+                rateStart = std::chrono::steady_clock::now();
             }
-            case Complex16bit: {
-                int16_t* in = (int16_t*)iqs.AlternIQStream;
-                for(size_t i = 0; i < packetSamples; ++i) temp_buf[i] = std::complex<float>(in[2*i] / 32767.0f, in[2*i+1] / 32767.0f);
-                break;
-            }
-            case Complex32bit: {
-                int32_t* in = (int32_t*)iqs.AlternIQStream;
-                for(size_t i = 0; i < packetSamples; ++i) {
-                    temp_buf[i] = std::complex<float>(
-                        static_cast<float>(in[2*i]) / 2147483647.0f,
-                        static_cast<float>(in[2*i+1]) / 2147483647.0f
-                    );
+
+            int ret = IQS_GetIQStream_PM1(&_dev_handle, &iqs);
+
+                if (!_rx_thread_running) break;
+                if (ret < 0) {
+                    if (ret == APIRETVAL_WARNING_BusTimeOut) { SoapySDR_log(SOAPY_SDR_SSI, "T"); continue; }
+                    if (ret == APIRETVAL_WARNING_IFOverflow) {
+                        SoapySDR_log(
+                            SOAPY_SDR_WARNING,
+                            "Harogic IF overload");
+                        continue;
+                    }
+                    SoapySDR_logf(SOAPY_SDR_ERROR, "Fatal streaming error: %d. Worker thread stopping.", ret);
+                    break;
                 }
-                break;
-            }
-            // We don't handle Complexfloat because activateStream prevents it from being selected
-            default:
-                std::fill(temp_buf.begin(), temp_buf.end(), std::complex<float>(0.0f, 0.0f));
-                break;
-        }
 
-        std::unique_lock<std::mutex> lock(_buffer_mutex);
-        if (!_ring_buffer.write(temp_buf.data(), packetSamples)) SoapySDR_log(SOAPY_SDR_SSI, "O");
-        lock.unlock();
-        _buffer_cv.notify_one();
+                uint32_t packetSamples = iqs.IQS_StreamInfo.PacketSamples;
+
+                if (packetSamples == 0 || iqs.AlternIQStream == nullptr) continue;
+
+
+                bool timestampDiscontinuity = false;
+
+                const uint64_t timestamp =
+                    iqs.IQS_TriggerInfo.SysTimerCountOfFirstDataPoint;
+
+                const double actualSampleRate =
+                    iqs.IQS_StreamInfo.IQSampleRate;
+
+                const uint64_t ticksPerSample =
+                    std::isfinite(actualSampleRate) && actualSampleRate > 0.0
+                        ? static_cast<uint64_t>(
+                            std::llround(HTRA_TIMER_FREQUENCY_HZ / actualSampleRate))
+                        : 0;
+
+                if (timestampValid && actualSampleRate > 0.0) {
+
+
+
+                    if (ticksPerSample > 0) {
+
+                        ++timestampChecks;
+
+                        const uint64_t expectedDelta =
+                            static_cast<uint64_t>(previousPacketSamples)
+                            * ticksPerSample;
+
+                        if (timestamp >= previousTimestamp) {
+
+                            timestampDelta = timestamp - previousTimestamp;
+
+                            if (timestampDelta != expectedDelta) {
+
+                                ++timestampErrors;
+                                timestampDiscontinuity = true;
+                                if (timestampDelta > expectedDelta &&
+                                    (timestampDelta - expectedDelta)
+                                        % ticksPerSample == 0) {
+
+                                    missingSamples +=
+                                        (timestampDelta - expectedDelta)
+                                        / ticksPerSample;
+
+                                } else {
+                                    ++timestampAnomalies;
+                                }
+                            }
+
+                        } else {
+                            ++timestampErrors;
+                            timestampDiscontinuity = true;
+                            ++timestampAnomalies;
+                        }
+                    }
+                }
+
+                previousTimestamp = timestamp;
+                previousPacketSamples = packetSamples;
+                timestampValid = true;
+
+                if (temp_buf.size() != packetSamples)
+                    temp_buf.resize(packetSamples);
+
+                switch (_profile.DataFormat) {
+                    case Complex8bit: {
+                        const auto* in =
+                            static_cast<const int8_t*>(iqs.AlternIQStream);
+
+                        for (size_t i = 0; i < packetSamples; ++i) {
+                            temp_buf[i] = std::complex<float>(
+                                in[2 * i]     / 128.0f,
+                                in[2 * i + 1] / 128.0f);
+                        }
+                        break;
+                    }
+
+                    case Complex16bit: {
+                        const auto* in =
+                            static_cast<const int16_t*>(iqs.AlternIQStream);
+
+                        for (size_t i = 0; i < packetSamples; ++i) {
+                            temp_buf[i] = std::complex<float>(
+                                in[2 * i]     / 32768.0f,
+                                in[2 * i + 1] / 32768.0f);
+                        }
+                        break;
+                    }
+
+                    case Complex32bit: {
+                        const auto* in =
+                            static_cast<const int32_t*>(iqs.AlternIQStream);
+
+                        for (size_t i = 0; i < packetSamples; ++i) {
+                            temp_buf[i] = std::complex<float>(
+                                static_cast<float>(in[2 * i])
+                                    / 2147483648.0f,
+                                static_cast<float>(in[2 * i + 1])
+                                    / 2147483648.0f);
+                        }
+                        break;
+                    }
+
+                    default:
+                        throw std::runtime_error(
+                            "Unsupported hardware IQ format");
+                }
+
+
+                std::unique_lock<std::mutex> lock(_buffer_mutex);
+
+                _rxSamples += packetSamples;
+
+                if (timestampDiscontinuity) {
+                    _overflow_flag = true;
+
+                    SoapySDR_log(
+                        SOAPY_SDR_WARNING,
+                        "Harogic hardware timestamp discontinuity");
+                }
+
+                if (_overflow_flag.load()) {
+
+                    // Wait for readStream to recover from overflow.
+                    _droppedSamples += packetSamples;
+
+                } else if (_ring_buffer.write(
+                    temp_buf.data(), packetSamples)) {
+
+                    if (_ring_buffer.size() == packetSamples) {
+
+                        _bufferTimestamp = timestamp;
+                        _bufferTicksPerSample = ticksPerSample;
+                        _bufferTimestampValid = ticksPerSample > 0;
+                    }
+
+                    _bufferedSamples += packetSamples;
+                } else {
+
+                    _droppedSamples += packetSamples;
+                    _overflow_flag = true;
+
+                    SoapySDR_log(
+                        SOAPY_SDR_SSI, "O");
+                }
+
+                lock.unlock();
+                deviceLock.unlock();
+
+                _buffer_cv.notify_one();
+
+                // Measure actual incoming sample rate
+                rateSamples += packetSamples;
+
+                auto now = std::chrono::steady_clock::now();
+
+                double elapsed =
+                    std::chrono::duration<double>(now - rateStart).count();
+
+                if (elapsed >= 1.0) {
+
+                SoapySDR_logf(
+                    SOAPY_SDR_INFO,
+                    "Timestamp checks: %" PRIu64
+                    ", Errors: %" PRIu64
+                    ", Missing samples: %" PRIu64
+                    ", Anomalies: %" PRIu64,
+                    timestampChecks,
+                    timestampErrors,
+                    missingSamples,
+                    timestampAnomalies);
+
+                    SoapySDR_logf(
+                        SOAPY_SDR_INFO,
+                        "Actual RX rate: %.6f MS/s",
+                        rateSamples / elapsed / 1e6);
+
+                    rateSamples = 0;
+                    rateStart = now;
+                }
+
+
+
+                
+            }
+        } catch (const std::exception &e) {
+            SoapySDR_logf(
+                SOAPY_SDR_ERROR,
+                "RX worker exception: %s",
+                e.what());
+
+        } catch (...) {
+            SoapySDR_log(
+                SOAPY_SDR_ERROR,
+                "RX worker caught unknown exception");
+        }
+    {
+        std::lock_guard<std::mutex> bufferLock(_buffer_mutex);
+        _rx_thread_running = false;
     }
 
     _buffer_cv.notify_all();
+
+    SoapySDR_logf(
+        SOAPY_SDR_DEBUG,
+        "Final timestamp statistics: "
+        "Checks=%" PRIu64
+        ", Errors=%" PRIu64
+        ", Missing samples=%" PRIu64
+        ", Anomalies=%" PRIu64,
+        timestampChecks,
+        timestampErrors,
+        missingSamples,
+        timestampAnomalies);
+
     SoapySDR_log(SOAPY_SDR_INFO, "RX worker thread finished.");
 }
 
 SoapySDR::ArgInfoList SoapyHarogic::getSettingInfo(void) const {
+    std::lock_guard<std::mutex> lock(_device_mutex);
     SoapySDR::ArgInfoList infos;
     SoapySDR::ArgInfo gain_strat_arg;
     gain_strat_arg.key = "gain_strategy";
@@ -573,6 +1061,7 @@ SoapySDR::ArgInfoList SoapyHarogic::getSettingInfo(void) const {
     return infos;
 }
 void SoapyHarogic::writeSetting(const std::string &key, const std::string &value) {
+    std::lock_guard<std::mutex> lock(_device_mutex);
     if (key == "gain_strategy") _gain_strategy = (value == "Low Noise") ? LowNoisePreferred : HighLinearityPreferred;
     else if (key == "lo_mode") {
         if (value == "Speed") _lo_mode = LOOpt_Speed;
@@ -583,6 +1072,7 @@ void SoapyHarogic::writeSetting(const std::string &key, const std::string &value
     if (_rx_thread_running) _apply_settings();
 }
 std::string SoapyHarogic::readSetting(const std::string &key) const {
+    std::lock_guard<std::mutex> lock(_device_mutex);
     if (key == "gain_strategy") return (_gain_strategy == LowNoisePreferred) ? "Low Noise" : "High Linearity";
     if (key == "lo_mode") {
         if (_lo_mode == LOOpt_Speed) return "Speed";
@@ -599,11 +1089,12 @@ std::vector<std::string> SoapyHarogic::listAntennas(const int, const size_t) con
     return antennas;
 }
 void SoapyHarogic::setAntenna(const int, const size_t, const std::string &name) {
+    std::lock_guard<std::mutex> lock(_device_mutex);
     if (_rx_ports.find(name) == _rx_ports.end()) throw std::runtime_error("Invalid antenna name: " + name);
     _antenna = name;
     if (_rx_thread_running) _apply_settings();
 }
-std::string SoapyHarogic::getAntenna(const int, const size_t) const { return _antenna; }
+std::string SoapyHarogic::getAntenna(const int, const size_t) const { std::lock_guard<std::mutex> lock(_device_mutex); return _antenna; }
 
 std::vector<std::string> SoapyHarogic::listGains(const int, const size_t) const { return {"REF", "PREAMP", "IF_AGC"}; }
 bool SoapyHarogic::hasGainMode(const int, const size_t) const { return false; }
@@ -612,13 +1103,62 @@ bool SoapyHarogic::getGainMode(const int, const size_t) const { return false; }
 void SoapyHarogic::setGain(const int dir, const size_t chan, const double value) { this->setGain(dir, chan, "REF", value); }
 double SoapyHarogic::getGain(const int dir, const size_t chan) const { return this->getGain(dir, chan, "REF"); }
 SoapySDR::Range SoapyHarogic::getGainRange(const int dir, const size_t chan) const { return this->getGainRange(dir, chan, "REF"); }
-void SoapyHarogic::setGain(const int, const size_t, const std::string &name, const double value) {
-    if (name == "REF") { _ref_level = static_cast<int>(value); }
-    else if (name == "PREAMP") { _preamp_mode = (value > 0.5) ? AutoOn : ForcedOff; }
-    else if (name == "IF_AGC") { _if_agc = (value > 0.5); }
-    if (_rx_thread_running) _apply_settings();
+
+void SoapyHarogic::setGain(
+    const int,
+    const size_t,
+    const std::string &name,
+    const double value)
+{
+    std::lock_guard<std::mutex> lock(_device_mutex);
+
+    if (!std::isfinite(value))
+        throw std::invalid_argument(
+            "Invalid gain value");
+
+    if (name == "REF") {
+
+        if (value < -100.0 || value > 7.0)
+            throw std::invalid_argument(
+                "Reference level out of range");
+
+        const int level = static_cast<int>(value);
+
+        if (_ref_level == level)
+            return;
+
+        _ref_level = level;
+
+    } else if (name == "PREAMP") {
+
+        const auto mode =
+            (value > 0.5) ? AutoOn : ForcedOff;
+
+        if (_preamp_mode == mode)
+            return;
+
+        _preamp_mode = mode;
+
+    } else if (name == "IF_AGC") {
+
+        const bool enabled = value > 0.5;
+
+        if (_if_agc == enabled)
+            return;
+
+        _if_agc = enabled;
+
+    } else {
+        throw std::invalid_argument(
+            "Unknown gain name: " + name);
+    }
+
+    if (_rx_thread_running)
+        _apply_settings();
 }
+
 double SoapyHarogic::getGain(const int, const size_t, const std::string &name) const {
+    std::lock_guard<std::mutex> lock(_device_mutex);
     if (name == "REF") return _ref_level;
     if (name == "PREAMP") return (_preamp_mode == AutoOn) ? 1.0 : 0.0;
     if (name == "IF_AGC") return _if_agc ? 1.0 : 0.0;
@@ -630,54 +1170,199 @@ SoapySDR::Range SoapyHarogic::getGainRange(const int, const size_t, const std::s
     return SoapySDR::Range(0.0, 0.0);
 }
 
-void SoapyHarogic::setFrequency(const int, const size_t, const std::string &, const double frequency, const SoapySDR::Kwargs &) { _center_freq = frequency; if (_rx_thread_running) _apply_settings(); }
-double SoapyHarogic::getFrequency(const int, const size_t, const std::string &) const { return _center_freq; }
+
+void SoapyHarogic::setFrequency(
+    const int,
+    const size_t,
+    const std::string &,
+    const double frequency,
+    const SoapySDR::Kwargs &)
+{
+    std::lock_guard<std::mutex> lock(_device_mutex);
+
+    if (!std::isfinite(frequency) ||
+        frequency < MIN_FREQ ||
+        frequency > MAX_FREQ)
+        throw std::invalid_argument(
+            "Frequency out of range");
+
+    if (_center_freq == frequency)
+        return;
+
+    _center_freq = frequency;
+
+    if (_rx_thread_running)
+        _apply_settings();
+}
+
+double SoapyHarogic::getFrequency(
+    const int, const size_t, const std::string &) const
+{
+    std::lock_guard<std::mutex> lock(_device_mutex);
+    return _center_freq;
+}
 std::vector<std::string> SoapyHarogic::listFrequencies(const int, const size_t) const { return {"RF"}; }
-SoapySDR::RangeList SoapyHarogic::getFrequencyRange(const int, const size_t, const std::string &) const { return {SoapySDR::Range(MIN_FREQ, MAX_FREQ)}; }
-void SoapyHarogic::setSampleRate(const int, const size_t, const double rate) { _sample_rate = rate; if (_rx_thread_running) _apply_settings(); }
-double SoapyHarogic::getSampleRate(const int, const size_t) const { return _sample_rate; }
+SoapySDR::RangeList SoapyHarogic::getFrequencyRange(
+    const int, const size_t, const std::string &) const
+{
+    return {SoapySDR::Range(MIN_FREQ, MAX_FREQ)};
+}
+
+void SoapyHarogic::setSampleRate(
+    const int,
+    const size_t,
+    const double rate)
+{
+    std::lock_guard<std::mutex> lock(_device_mutex);
+
+    if (!std::isfinite(rate) || rate <= 0.0)
+        throw std::invalid_argument(
+            "Invalid sample rate");
+
+    const auto it = std::find_if(
+        _available_sample_rates.begin(),
+        _available_sample_rates.end(),
+        [rate](double supportedRate) {
+            return std::abs(supportedRate - rate)
+                <= supportedRate * 1e-9;
+        });
+
+    if (it == _available_sample_rates.end())
+        throw std::invalid_argument(
+            "Unsupported sample rate: " +
+            std::to_string(rate));
+
+    if (_sample_rate == *it)
+        return;
+
+    _sample_rate = *it;
+
+    if (_rx_thread_running)
+        _apply_settings();
+}
+
+double SoapyHarogic::getSampleRate(const int, const size_t) const { std::lock_guard<std::mutex> lock(_device_mutex); return _sample_rate; }
 std::vector<double> SoapyHarogic::listSampleRates(const int, const size_t) const { return _available_sample_rates; }
 
-void SoapyHarogic::_apply_settings() {
-    std::lock_guard<std::mutex> lock(_device_mutex);
-    if (!_dev_handle) return;
-    
-    SoapySDR_log(SOAPY_SDR_INFO, "--- Applying Settings Update ---");
 
-    if (_native_format_selection == "CF32") { /* Fallback handled in activateStream */ _profile.DataFormat = Complex16bit; }
-    else if (_native_format_selection == "CS32") _profile.DataFormat = Complex32bit;
-    else if (_native_format_selection == "CS16") _profile.DataFormat = Complex16bit;
-    else if (_native_format_selection == "CS8") _profile.DataFormat = Complex8bit;
-    else _profile.DataFormat = (_sample_rate > RESOLTRIG) ? Complex8bit : Complex16bit;
-    
-    _profile.CenterFreq_Hz = _center_freq;
-    _profile.RefLevel_dBm = _ref_level;
-    _profile.DecimateFactor = (uint32_t)(_available_sample_rates[0] / _sample_rate);
-    _profile.RxPort = _rx_ports.at(_antenna);
-    _profile.GainStrategy = _gain_strategy;
-    _profile.Preamplifier = _preamp_mode;
-    _profile.EnableIFAGC = _if_agc;
-    _profile.LOOptimization = _lo_mode;
-    
-    SoapySDR_logf(SOAPY_SDR_INFO, "  - New Center Frequency: %.3f MHz", _profile.CenterFreq_Hz / 1e6);
-    SoapySDR_logf(SOAPY_SDR_INFO, "  - New Sample Rate:      %.3f MS/s", _sample_rate / 1e6);
-    SoapySDR_logf(SOAPY_SDR_INFO, "  - New Reference Level:  %d dBm", (int)_profile.RefLevel_dBm);
-    SoapySDR_logf(SOAPY_SDR_INFO, "  - New Preamp State:     %s", (_profile.Preamplifier == AutoOn) ? "Auto" : "Off");
-    SoapySDR_log(SOAPY_SDR_INFO, "------------------------------");
-
-    IQS_StreamInfo_TypeDef info;
-    int ret = IQS_Configuration(&_dev_handle, &_profile, &_profile, &info);
-    if (ret < 0) { 
-        SoapySDR_logf(SOAPY_SDR_ERROR, "Failed to apply settings: %d", ret);
+void SoapyHarogic::_apply_settings()
+{
+    // Caller must hold _device_mutex.
+    if (!_dev_handle || !_rx_thread_running)
         return;
-    }
-    _mtu = info.PacketSamples;
 
-    ret = IQS_BusTriggerStart(&_dev_handle);
-    if (ret < 0) {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "Could not re-trigger stream after settings change: %d", ret);
+    SoapySDR_log(
+        SOAPY_SDR_INFO,
+        "--- Applying Settings Update ---");
+
+    try {
+        IQS_Profile_TypeDef requestedProfile = _profile;
+        IQS_Profile_TypeDef actualProfile{};
+        IQS_StreamInfo_TypeDef info{};
+
+        requestedProfile.DataFormat =
+            _select_hardware_format();
+
+        requestedProfile.CenterFreq_Hz = _center_freq;
+        requestedProfile.RefLevel_dBm = _ref_level;
+
+        requestedProfile.DecimateFactor =
+            static_cast<uint32_t>(
+                _available_sample_rates[0] / _sample_rate);
+
+        requestedProfile.RxPort = _rx_ports.at(_antenna);
+        requestedProfile.GainStrategy = _gain_strategy;
+        requestedProfile.Preamplifier = _preamp_mode;
+        requestedProfile.EnableIFAGC = _if_agc;
+        requestedProfile.LOOptimization = _lo_mode;
+
+        int ret = IQS_BusTriggerStop(&_dev_handle);
+
+        if (ret != 0)
+            throw std::runtime_error(
+                "IQS_BusTriggerStop failed: " +
+                std::to_string(ret));
+
+        ret = IQS_Configuration(
+            &_dev_handle,
+            &requestedProfile,
+            &actualProfile,
+            &info);
+
+        if (ret != 0)
+            throw std::runtime_error(
+                "IQS_Configuration failed: " +
+                std::to_string(ret));
+
+        if (info.PacketSamples == 0)
+            throw std::runtime_error(
+                "Device returned an MTU of 0 samples");
+
+        _profile = actualProfile;
+        _mtu = info.PacketSamples;
+
+        {
+            std::lock_guard<std::mutex>
+                bufferLock(_buffer_mutex);
+
+            _discardedSamples += _ring_buffer.size();
+            _ring_buffer.clear();
+
+            _bufferTimestamp = 0;
+            _bufferTicksPerSample = 0;
+            _bufferTimestampValid = false;
+
+            // Report the intentional discontinuity.
+            _overflow_flag = true;
+        }
+
+        ret = IQS_BusTriggerStart(&_dev_handle);
+
+        if (ret != 0)
+            throw std::runtime_error(
+                "IQS_BusTriggerStart failed: " +
+                std::to_string(ret));
+
+        ++_configurationGeneration;
+
+        _buffer_cv.notify_all();
+
+        SoapySDR_logf(
+            SOAPY_SDR_INFO,
+            "Settings applied: %.6f MHz, %.6f MS/s, "
+            "%d dBm, MTU=%zu",
+            _profile.CenterFreq_Hz / 1e6,
+            _sample_rate / 1e6,
+            static_cast<int>(_profile.RefLevel_dBm),
+            _mtu);
+
+    } catch (...) {
+
+        {
+            std::lock_guard<std::mutex>
+                bufferLock(_buffer_mutex);
+
+            _rx_thread_running = false;
+
+            _discardedSamples += _ring_buffer.size();
+            _ring_buffer.clear();
+
+            _bufferTimestamp = 0;
+            _bufferTicksPerSample = 0;
+            _bufferTimestampValid = false;
+            _overflow_flag = false;
+        }
+
+        _buffer_cv.notify_all();
+
+        SoapySDR_log(
+            SOAPY_SDR_ERROR,
+            "Runtime reconfiguration failed");
+
+        throw;
     }
 }
+
 
 static SoapySDR::KwargsList findHarogic(const SoapySDR::Kwargs &args) {
     SoapySDR::KwargsList results;
