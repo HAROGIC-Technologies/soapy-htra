@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.8)
-project(SoapyHarogic CXX)
+project(SoapyHarogic VERSION 0.1.0 LANGUAGES CXX)
 
 # SoapyHarogic is implemented as a standard SoapySDR device module.
 # GNU Radio support is provided by GNU Radio's built-in Soapy Custom Source;
@@ -21,6 +21,7 @@ SOAPY_SDR_MODULE_UTIL(
     TARGET HarogicSupport
     SOURCES ${SOURCES}
     LIBRARIES ${LibHTRA_LIBRARIES}
+    VERSION ${PROJECT_VERSION}
 )
 
 target_include_directories(HarogicSupport PRIVATE
