@@ -42,6 +42,7 @@
 #include <cinttypes>
 #include <cstring> // For memcpy
 #include <complex>
+#include <type_traits>
 
 // Define constants for clarity
 #define RESOLTRIG 60e6  // Sample rate threshold for auto-selecting CS8
@@ -58,25 +59,69 @@ class RingBuffer
             _buffer.resize(capacity);
         }
 
-        bool write(const T *data, size_t len) {
-            if (len > _capacity - _size.load()) return false; // Not enough space
-            for (size_t i = 0; i < len; ++i) {
-                _buffer[_writePos] = data[i];
-                _writePos = (_writePos + 1) % _capacity;
-            }
-            _size += len;
-            return true;
-        }
+bool write(const T *data, size_t len)
+{
+    static_assert(
+        std::is_trivially_copyable<T>::value,
+        "RingBuffer requires trivially copyable samples");
 
-        size_t read(T *data, size_t len) {
-            size_t toRead = std::min(len, _size.load());
-            for (size_t i = 0; i < toRead; ++i) {
-                data[i] = _buffer[_readPos];
-                _readPos = (_readPos + 1) % _capacity;
-            }
-            _size -= toRead;
-            return toRead;
-        }
+    if (len == 0) return true;
+
+    if (len > _capacity - _size.load())
+        return false;
+
+    const size_t first =
+        std::min(len, _capacity - _writePos);
+
+    const size_t second = len - first;
+
+    std::memcpy(
+        _buffer.data() + _writePos,
+        data,
+        first * sizeof(T));
+
+    if (second > 0) {
+        std::memcpy(
+            _buffer.data(),
+            data + first,
+            second * sizeof(T));
+    }
+
+    _writePos = (_writePos + len) % _capacity;
+    _size += len;
+
+    return true;
+}
+
+size_t read(T *data, size_t len)
+{
+    const size_t toRead =
+        std::min(len, _size.load());
+
+    if (toRead == 0) return 0;
+
+    const size_t first =
+        std::min(toRead, _capacity - _readPos);
+
+    const size_t second = toRead - first;
+
+    std::memcpy(
+        data,
+        _buffer.data() + _readPos,
+        first * sizeof(T));
+
+    if (second > 0) {
+        std::memcpy(
+            data + first,
+            _buffer.data(),
+            second * sizeof(T));
+    }
+
+    _readPos = (_readPos + toRead) % _capacity;
+    _size -= toRead;
+
+    return toRead;
+}
 
         void clear() {
             _size = 0;
@@ -156,9 +201,10 @@ class SoapyHarogic : public SoapySDR::Device
         std::vector<double> listSampleRates(const int direction, const size_t channel) const override;
 
     private:
+        int _deactivate_stream();
         void _rx_thread();
         void _apply_settings();
-
+        DataFormat_TypeDef _select_hardware_format() const;
 
         // Device identification
         std::string _serial;
@@ -171,17 +217,30 @@ class SoapyHarogic : public SoapySDR::Device
         // Harogic API handles and state
         void* _dev_handle;
         IQS_Profile_TypeDef _profile;
+        uint64_t _configurationGeneration = 0;
         
         // Stream management
         size_t _mtu;
         std::atomic<bool> _rx_thread_running;
         std::thread _rx_worker_thread;
         RingBuffer<std::complex<float>> _ring_buffer;
-        std::mutex _device_mutex; // Protects _dev_handle
-        std::mutex _buffer_mutex; // Protects _ring_buffer (for condition variable)
+        // Lock order: lifecycle -> device -> buffer.
+        std::mutex _lifecycle_mutex;
+        mutable std::mutex _device_mutex;
+        std::mutex _buffer_mutex;
         std::condition_variable _buffer_cv;
         std::atomic<bool> _overflow_flag;
-
+        // Stream statistics
+        uint64_t _rxSamples = 0;
+        uint64_t _bufferedSamples = 0;
+        uint64_t _deliveredSamples = 0;
+        uint64_t _droppedSamples = 0;
+        uint64_t _discardedSamples = 0;
+        uint64_t _overflowEvents = 0;
+        // Ring buffer timestamp tracking
+        uint64_t _bufferTimestamp = 0;
+        uint64_t _bufferTicksPerSample = 0;
+        bool _bufferTimestampValid = false;
         // Cached settings
         double _sample_rate;
         double _center_freq;
