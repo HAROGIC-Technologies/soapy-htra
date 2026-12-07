@@ -4,6 +4,14 @@ SoapyHarogic integrates **HAROGIC HTRA-series receivers** with the vendor-neutra
 
 This allows compatible applications such as **GNU Radio**, Gqrx, SDR++, and custom SoapySDR programs to use a HAROGIC receiver through a common SDR interface instead of calling the device API directly.
 
+## Windows support
+
+Windows x64 build instructions, streaming behavior and validation:
+[Windows installation guide](WINDOWS.md).
+
+Hardware regression tests:
+[Testing and validation](tests/README.md).
+
 ## Contents
 
 - [How it works](#how-it-works)

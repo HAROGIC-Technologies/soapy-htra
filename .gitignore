@@ -1,0 +1,30 @@
+
+# Build directories
+/build/
+/build-*/
+/soapy-htra/build/
+/soapy-htra/build-*/
+
+# Windows SDK binaries (local installation)
+/htra_sdk/htraapi/lib/win64/
+
+# Python generated files
+__pycache__/
+*.pyc
+*.pyo
+
+# Local GNU Radio experiments
+/Harogic_PXN90*
+
+# IDE settings
+.vscode/
+.vs/
+
+# Temporary and backup files
+*.old
+*.bak
+*.tmp
+
+# Windows system files
+Thumbs.db
+Desktop.ini

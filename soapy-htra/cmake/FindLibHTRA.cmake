@@ -8,14 +8,38 @@
 #  LibHTRA_VERSION - The libhtra version
 #
 
-find_package(PkgConfig)
-pkg_check_modules(PC_LibHTRA libhtra)
+find_package(PkgConfig QUIET)
+
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(PC_LibHTRA QUIET libhtra)
+endif()
+
 set(LibHTRA_CFLAGS_OTHER ${PC_LibHTRA_CFLAGS_OTHER})
+
+# Bundled Harogic SDK
+get_filename_component(HTRA_SDK_ROOT
+    "${CMAKE_CURRENT_LIST_DIR}/../../htra_sdk/htraapi"
+    ABSOLUTE
+)
+
+set(HTRA_PLATFORM_LIBRARY_HINTS)
+
+if(WIN32)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        list(APPEND HTRA_PLATFORM_LIBRARY_HINTS
+            "${HTRA_SDK_ROOT}/lib/win64"
+            "$ENV{LibHTRA_DIR}/lib/win64"
+            "$ENV{HTRA_ROOT}/lib/win64"
+        )
+    endif()
+endif()
 
 find_path(
     LibHTRA_INCLUDE_DIRS
     NAMES HTRA_API.h htra_api.h
     HINTS $ENV{LibHTRA_DIR}/include
+        "${HTRA_SDK_ROOT}/inc"
+        "${HTRA_SDK_ROOT}/include"
         $ENV{LibHTRA_DIR}/inc
         ${PC_LibHTRA_INCLUDEDIR}
         $ENV{HTRA_ROOT}/include
@@ -37,6 +61,7 @@ find_library(
     LibHTRA_LIBRARIES
     NAMES HTRA_API htra_api libHTRA_API htra libhtra_api htraapi
     HINTS $ENV{LibHTRA_DIR}/lib
+        ${HTRA_PLATFORM_LIBRARY_HINTS}
         $ENV{LibHTRA_DIR}/lib64
         ${PC_LibHTRA_LIBDIR}
         $ENV{HTRA_ROOT}/lib
@@ -59,7 +84,10 @@ find_library(
 
 # Try to find version information
 if(LibHTRA_INCLUDE_DIRS)
-    set(LibHTRA_VERSION_FILE "${LibHTRA_INCLUDE_DIRS}/HTRA_API.h")
+    set(LibHTRA_VERSION_FILE "${LibHTRA_INCLUDE_DIRS}/htra_api.h")
+    if(NOT EXISTS "${LibHTRA_VERSION_FILE}")
+        set(LibHTRA_VERSION_FILE "${LibHTRA_INCLUDE_DIRS}/HTRA_API.h")
+    endif()
     if(EXISTS ${LibHTRA_VERSION_FILE})
         file(STRINGS ${LibHTRA_VERSION_FILE} LibHTRA_VERSION_MAJOR_LINE REGEX "^#define[ \t]+Major_Version[ \t]+[0-9]+")
         file(STRINGS ${LibHTRA_VERSION_FILE} LibHTRA_VERSION_MINOR_LINE REGEX "^#define[ \t]+Minor_Version[ \t]+[0-9]+")
